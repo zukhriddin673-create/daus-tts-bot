@@ -35,24 +35,21 @@ VOICES = {
         "Сардор": "uz-UZ-SardorNeural",
         "Мадина": "uz-UZ-MadinaNeural",
     },
-}
-
-PRESETS = {
-    "⚡ Сергек": ("+12%", "+5Hz"),
-    "✨ Әдемі": ("+0%", "+8Hz"),
-    "✝️ Қалыпты": ("+0%", "+0Hz"),
+    "🇬🇧 Ағылшынша": {
+        "Guy": "en-US-GuyNeural",
+        "Aria": "en-US-AriaNeural",
+    },
 }
 
 USER_STATE: dict[int, dict[str, str]] = {}
-AUDIO_CACHE: dict[tuple[str, str, str, str], bytes] = {}
+AUDIO_CACHE: dict[tuple[str, str], bytes] = {}
 
 
 def main_menu() -> RKM:
     return RKM(
         keyboard=[
             [KB(text="🇰🇿 Қазақша"), KB(text="🇷🇺 Орысша")],
-            [KB(text="🇺🇿 Өзбекше")],
-            [KB(text="⚡ Сергек"), KB(text="✨ Әдемі"), KB(text="✝️ Қалыпты")],
+            [KB(text="🇺🇿 Өзбекше"), KB(text="🇬🇧 Ағылшынша")],
         ],
         resize_keyboard=True,
     )
@@ -69,14 +66,8 @@ def voices_menu(lang: str) -> RKM:
     )
 
 
-async def synth_tts(
-    text: str,
-    voice: str,
-    rate: str = "+0%",
-    pitch: str = "+0Hz",
-    retries: int = 3,
-) -> bytes:
-    cache_key = (text, voice, rate, pitch)
+async def synth_tts(text: str, voice: str, retries: int = 3) -> bytes:
+    cache_key = (text, voice)
     if cache_key in AUDIO_CACHE:
         return AUDIO_CACHE[cache_key]
 
@@ -84,12 +75,7 @@ async def synth_tts(
     for attempt in range(1, retries + 1):
         try:
             async def _generate() -> bytes:
-                communicate = edge_tts.Communicate(
-                    text=text,
-                    voice=voice,
-                    rate=rate,
-                    pitch=pitch,
-                )
+                communicate = edge_tts.Communicate(text=text, voice=voice)
                 buf = BytesIO()
                 async for chunk in communicate.stream():
                     if chunk.get("type") == "audio":
@@ -107,12 +93,10 @@ async def synth_tts(
         except Exception as err:
             last_error = err
             logging.exception(
-                "EDGE_TTS_FAILED attempt=%s/%s voice=%s rate=%s pitch=%s",
+                "EDGE_TTS_FAILED attempt=%s/%s voice=%s",
                 attempt,
                 retries,
                 voice,
-                rate,
-                pitch,
             )
             if attempt < retries:
                 await asyncio.sleep(1.5 * attempt)
@@ -127,9 +111,9 @@ dp = Dispatcher()
 async def cmd_start(message: Message) -> None:
     USER_STATE.setdefault(
         message.from_user.id,
-        {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural", "preset": "✝️ Қалыпты"},
+        {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural"},
     )
-    await message.answer("Тілді немесе дауыс пресетін таңда:", reply_markup=main_menu())
+    await message.answer("Тілді таңда:", reply_markup=main_menu())
 
 
 @dp.message(F.text.in_(VOICES.keys()))
@@ -137,7 +121,7 @@ async def pick_lang(message: Message) -> None:
     lang = message.text
     state = USER_STATE.setdefault(
         message.from_user.id,
-        {"lang": lang, "voice": list(VOICES[lang].values())[0], "preset": "✝️ Қалыпты"},
+        {"lang": lang, "voice": list(VOICES[lang].values())[0]},
     )
     state["lang"] = lang
     await message.answer(f"{lang} таңдалды. Кім айтатынын таңда:", reply_markup=voices_menu(lang))
@@ -148,23 +132,12 @@ async def back_menu(message: Message) -> None:
     await message.answer("Басты мәзір:", reply_markup=main_menu())
 
 
-@dp.message(F.text.in_(PRESETS.keys()))
-async def pick_preset(message: Message) -> None:
-    preset = message.text
-    state = USER_STATE.setdefault(
-        message.from_user.id,
-        {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural", "preset": preset},
-    )
-    state["preset"] = preset
-    await message.answer(f"✅ Пресет таңдалды: {preset}", reply_markup=main_menu())
-
-
 @dp.message(F.text)
 async def handle_text(message: Message) -> None:
     user_id = message.from_user.id
     state = USER_STATE.setdefault(
         user_id,
-        {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural", "preset": "✝️ Қалыпты"},
+        {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural"},
     )
     text = message.text.strip()
 
@@ -182,13 +155,9 @@ async def handle_text(message: Message) -> None:
         await message.answer("Мәтін 800 таңбадан аспауы керек.")
         return
 
-    rate, pitch = PRESETS.get(state["preset"], ("+0%", "+0Hz"))
     try:
-        audio = await synth_tts(text=text, voice=state["voice"], rate=rate, pitch=pitch)
-        await message.answer_voice(
-            voice=BF(audio, filename="tts.mp3"),
-            caption=f"{state['preset']}",
-        )
+        audio = await synth_tts(text=text, voice=state["voice"])
+        await message.answer_voice(voice=BF(audio, filename="tts.mp3"))
     except Exception:
         await message.answer(
             "⚠️ TTS уақытша жауап бермеді, сәлден соң қайтала.\n"

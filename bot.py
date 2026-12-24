@@ -31,25 +31,17 @@ VOICES = {
         "Дмитрий": "ru-RU-DmitryNeural",
         "Светлана": "ru-RU-SvetlanaNeural",
     },
-    "🇺🇿 Өзбекше": {
-        "Сардор": "uz-UZ-SardorNeural",
-        "Мадина": "uz-UZ-MadinaNeural",
-    },
-    "🇬🇧 Ағылшынша": {
-        "Guy": "en-US-GuyNeural",
-        "Aria": "en-US-AriaNeural",
-    },
 }
 
 USER_STATE: dict[int, dict[str, str]] = {}
 AUDIO_CACHE: dict[tuple[str, str], bytes] = {}
+TTS_SEMAPHORE = asyncio.Semaphore(3)
 
 
 def main_menu() -> RKM:
     return RKM(
         keyboard=[
             [KB(text="🇰🇿 Қазақша"), KB(text="🇷🇺 Орысша")],
-            [KB(text="🇺🇿 Өзбекше"), KB(text="🇬🇧 Ағылшынша")],
         ],
         resize_keyboard=True,
     )
@@ -71,37 +63,41 @@ async def synth_tts(text: str, voice: str, retries: int = 3) -> bytes:
     if cache_key in AUDIO_CACHE:
         return AUDIO_CACHE[cache_key]
 
-    last_error: Exception | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            async def _generate() -> bytes:
-                communicate = edge_tts.Communicate(text=text, voice=voice)
-                buf = BytesIO()
-                async for chunk in communicate.stream():
-                    if chunk.get("type") == "audio":
-                        buf.write(chunk["data"])
-                data = buf.getvalue()
-                if not data:
-                    raise RuntimeError("Empty audio stream from edge_tts")
-                return data
+    async with TTS_SEMAPHORE:
+        if cache_key in AUDIO_CACHE:
+            return AUDIO_CACHE[cache_key]
 
-            audio_bytes = await asyncio.wait_for(_generate(), timeout=25)
-            AUDIO_CACHE[cache_key] = audio_bytes
-            if len(AUDIO_CACHE) > 200:
-                AUDIO_CACHE.pop(next(iter(AUDIO_CACHE)))
-            return audio_bytes
-        except Exception as err:
-            last_error = err
-            logging.exception(
-                "EDGE_TTS_FAILED attempt=%s/%s voice=%s",
-                attempt,
-                retries,
-                voice,
-            )
-            if attempt < retries:
-                await asyncio.sleep(1.5 * attempt)
+        last_error: Exception | None = None
+        for attempt in range(1, retries + 1):
+            try:
+                async def _generate() -> bytes:
+                    communicate = edge_tts.Communicate(text=text, voice=voice)
+                    buf = BytesIO()
+                    async for chunk in communicate.stream():
+                        if chunk.get("type") == "audio":
+                            buf.write(chunk["data"])
+                    data = buf.getvalue()
+                    if not data:
+                        raise RuntimeError("Empty audio stream from edge_tts")
+                    return data
 
-    raise RuntimeError(f"TTS failed after {retries} attempts") from last_error
+                audio_bytes = await asyncio.wait_for(_generate(), timeout=20)
+                AUDIO_CACHE[cache_key] = audio_bytes
+                if len(AUDIO_CACHE) > 300:
+                    AUDIO_CACHE.pop(next(iter(AUDIO_CACHE)))
+                return audio_bytes
+            except Exception as err:
+                last_error = err
+                logging.exception(
+                    "EDGE_TTS_FAILED attempt=%s/%s voice=%s",
+                    attempt,
+                    retries,
+                    voice,
+                )
+                if attempt < retries:
+                    await asyncio.sleep(1.5 * attempt)
+
+        raise RuntimeError(f"TTS failed after {retries} attempts") from last_error
 
 
 dp = Dispatcher()
@@ -155,6 +151,10 @@ async def handle_text(message: Message) -> None:
         await message.answer("Мәтін 800 таңбадан аспауы керек.")
         return
 
+    wait_msg = None
+    if TTS_SEMAPHORE.locked():
+        wait_msg = await message.answer("⏳ Кезекте тұр, сәл күт...")
+
     try:
         audio = await synth_tts(text=text, voice=state["voice"])
         await message.answer_voice(voice=BF(audio, filename="tts.mp3"))
@@ -163,6 +163,12 @@ async def handle_text(message: Message) -> None:
             "⚠️ TTS уақытша жауап бермеді, сәлден соң қайтала.\n"
             "Қате қайталанса, админге жаз: @coalfmcrwwqxcrr"
         )
+    finally:
+        if wait_msg:
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
 
 
 async def health_check(request: web.Request) -> web.Response:

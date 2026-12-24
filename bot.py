@@ -51,6 +51,13 @@ VOICES = {
     },
 }
 
+VOICE_STYLE: dict[str, tuple[str, str]] = {
+    "kk-KZ-DauletNeural": ("-8%", "-2Hz"),
+    "kk-KZ-AigulNeural": ("-6%", "+2Hz"),
+    "ru-RU-DmitryNeural": ("+0%", "+0Hz"),
+    "ru-RU-SvetlanaNeural": ("+0%", "+0Hz"),
+}
+
 USER_STATE: dict[int, dict[str, str]] = {}
 AUDIO_CACHE: dict[tuple[str, str], bytes] = {}
 TTS_SEMAPHORE = asyncio.Semaphore(2)
@@ -188,7 +195,8 @@ def split_text(text: str, max_len: int = 450) -> list[str]:
 
 
 async def synth_tts(text: str, voice: str, retries: int = 3) -> bytes:
-    cache_key = (text, voice)
+    rate, pitch = VOICE_STYLE.get(voice, ("+0%", "+0Hz"))
+    cache_key = (text, f"{voice}|{rate}|{pitch}")
     if cache_key in AUDIO_CACHE:
         return AUDIO_CACHE[cache_key]
 
@@ -200,7 +208,12 @@ async def synth_tts(text: str, voice: str, retries: int = 3) -> bytes:
         for attempt in range(1, retries + 1):
             try:
                 async def _generate() -> bytes:
-                    communicate = edge_tts.Communicate(text=text, voice=voice)
+                    communicate = edge_tts.Communicate(
+                        text=text,
+                        voice=voice,
+                        rate=rate,
+                        pitch=pitch,
+                    )
                     buf = BytesIO()
                     async for chunk in communicate.stream():
                         if chunk.get("type") == "audio":

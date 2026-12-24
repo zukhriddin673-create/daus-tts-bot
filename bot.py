@@ -1,7 +1,10 @@
 import asyncio
+import json
 import logging
 import os
+from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import Path
 
 import edge_tts
 from aiogram import Bot, Dispatcher, F
@@ -21,6 +24,21 @@ logging.basicConfig(
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
+ADMIN_CONTACT = "@coalfmcrwwqxcrr"
+STATS_FILE = Path(os.getenv("STATS_FILE", "bot_stats.json"))
+
+
+def parse_admin_ids() -> set[int]:
+    raw = os.getenv("ADMIN_IDS", "")
+    ids: set[int] = set()
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.add(int(part))
+    return ids
+
+
+ADMIN_IDS: set[int] = parse_admin_ids()
 
 VOICES = {
     "🇰🇿 Қазақша": {
@@ -36,6 +54,70 @@ VOICES = {
 USER_STATE: dict[int, dict[str, str]] = {}
 AUDIO_CACHE: dict[tuple[str, str], bytes] = {}
 TTS_SEMAPHORE = asyncio.Semaphore(2)
+BROADCAST_WAITING: set[int] = set()
+STATS_LOCK = asyncio.Lock()
+
+
+def _today_key() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def load_stats() -> dict:
+    default = {
+        "users": {},
+        "total_tts": 0,
+        "daily_tts": {},
+    }
+    if not STATS_FILE.exists():
+        return default
+    try:
+        data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return default
+        data.setdefault("users", {})
+        data.setdefault("total_tts", 0)
+        data.setdefault("daily_tts", {})
+        return data
+    except Exception:
+        logging.exception("STATS_LOAD_FAILED")
+        return default
+
+
+STATS: dict = load_stats()
+
+
+def save_stats() -> None:
+    try:
+        tmp = STATS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(STATS, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(STATS_FILE)
+    except Exception:
+        logging.exception("STATS_SAVE_FAILED")
+
+
+async def record_user(user_id: int, username: str | None = None) -> None:
+    async with STATS_LOCK:
+        uid = str(user_id)
+        now = datetime.now(timezone.utc).isoformat()
+        entry = STATS["users"].get(uid, {})
+        entry.setdefault("first_seen", now)
+        entry["last_seen"] = now
+        if username:
+            entry["username"] = username
+        STATS["users"][uid] = entry
+        save_stats()
+
+
+async def record_tts() -> None:
+    async with STATS_LOCK:
+        day = _today_key()
+        STATS["total_tts"] = int(STATS.get("total_tts", 0)) + 1
+        STATS["daily_tts"][day] = int(STATS["daily_tts"].get(day, 0)) + 1
+        save_stats()
+
+
+def is_admin(user_id: int | None) -> bool:
+    return bool(user_id and user_id in ADMIN_IDS)
 
 
 def main_menu() -> RKM:
@@ -52,6 +134,23 @@ def voices_menu(lang: str) -> RKM:
             [KB(text=names[0]), KB(text=names[1])],
             [KB(text="🏠 Басты мәзір")],
         ],
+        resize_keyboard=True,
+    )
+
+
+def admin_menu() -> RKM:
+    return RKM(
+        keyboard=[
+            [KB(text="📢 Барлығына хабарлама жіберу")],
+            [KB(text="🏠 Басты мәзір")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def broadcast_cancel_menu() -> RKM:
+    return RKM(
+        keyboard=[[KB(text="❌ Таратуды тоқтату")]],
         resize_keyboard=True,
     )
 
@@ -136,8 +235,10 @@ dp = Dispatcher()
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message) -> None:
+    user = message.from_user
+    await record_user(user.id, user.username)
     USER_STATE.setdefault(
-        message.from_user.id,
+        user.id,
         {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural"},
     )
     await message.answer(
@@ -151,23 +252,75 @@ async def cmd_start(message: Message) -> None:
 
 @dp.message(Command("help"))
 async def cmd_help(message: Message) -> None:
+    user = message.from_user
+    await record_user(user.id, user.username)
     await message.answer(
         "Тілді → дауысты таңда да, мәтін жібер. Ұзын мәтін өзі бөлінеді.\n"
-        "Админ: @coalfmcrwwqxcrr",
+        f"Админ: {ADMIN_CONTACT}\n"
+        "Егер боттан қандай да бір ақау байқасаңыздар, админге жазыңыздар.",
         reply_markup=main_menu(),
     )
 
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message) -> None:
-    await message.answer("Админ: @coalfmcrwwqxcrr", reply_markup=main_menu())
+    user = message.from_user
+    await record_user(user.id, user.username)
+    if not is_admin(user.id):
+        await message.answer(
+            f"Бұл бөлім тек админге арналған.\nАдмин: {ADMIN_CONTACT}",
+            reply_markup=main_menu(),
+        )
+        return
+
+    total_users = len(STATS.get("users", {}))
+    today = _today_key()
+    today_users = sum(
+        1
+        for u in STATS.get("users", {}).values()
+        if str(u.get("last_seen", "")).startswith(today)
+    )
+    total_tts = int(STATS.get("total_tts", 0))
+    today_tts = int(STATS.get("daily_tts", {}).get(today, 0))
+
+    await message.answer(
+        "📊 **Админ панель**\n\n"
+        f"• Жалпы қолданушылар: **{total_users}**\n"
+        f"• Бүгін белсенді: **{today_users}**\n"
+        f"• Барлық дыбысталған мәтін: **{total_tts}**\n"
+        f"• Бүгінгі дыбыстау: **{today_tts}**\n\n"
+        "Төмендегі батырма арқылы барлығына хабарлама жібере аласың:",
+        reply_markup=admin_menu(),
+    )
+
+
+@dp.message(F.text == "📢 Барлығына хабарлама жіберу")
+async def start_broadcast(message: Message) -> None:
+    user = message.from_user
+    if not is_admin(user.id):
+        await message.answer(f"Рұқсат жоқ. Админ: {ADMIN_CONTACT}", reply_markup=main_menu())
+        return
+    BROADCAST_WAITING.add(user.id)
+    await message.answer(
+        "✍️ Барлық қолданушыға жіберілетін хабарлама мәтінін жаз.\n"
+        "Болдырмау үшін «❌ Таратуды тоқтату» батырмасын бас.",
+        reply_markup=broadcast_cancel_menu(),
+    )
+
+
+@dp.message(F.text == "❌ Таратуды тоқтату")
+async def cancel_broadcast(message: Message) -> None:
+    BROADCAST_WAITING.discard(message.from_user.id)
+    await message.answer("Тарату тоқтатылды.", reply_markup=admin_menu())
 
 
 @dp.message(F.text.in_(VOICES.keys()))
 async def pick_lang(message: Message) -> None:
+    user = message.from_user
+    await record_user(user.id, user.username)
     lang = message.text
     state = USER_STATE.setdefault(
-        message.from_user.id,
+        user.id,
         {"lang": lang, "voice": list(VOICES[lang].values())[0]},
     )
     state["lang"] = lang
@@ -176,6 +329,7 @@ async def pick_lang(message: Message) -> None:
 
 @dp.message(F.text == "🏠 Басты мәзір")
 async def back_menu(message: Message) -> None:
+    BROADCAST_WAITING.discard(message.from_user.id)
     await message.answer("Басты мәзір:", reply_markup=main_menu())
 
 
@@ -185,7 +339,32 @@ async def handle_text(message: Message) -> None:
     if not text or text.startswith("/"):
         return
 
-    user_id = message.from_user.id
+    user = message.from_user
+    user_id = user.id
+    await record_user(user_id, user.username)
+
+    if user_id in BROADCAST_WAITING and is_admin(user_id):
+        BROADCAST_WAITING.discard(user_id)
+        user_ids = [int(uid) for uid in STATS.get("users", {}).keys()]
+        sent = 0
+        failed = 0
+        status_msg = await message.answer(
+            f"📤 Тарату басталды ({len(user_ids)} адам)..."
+        )
+        for target_id in user_ids:
+            try:
+                await message.bot.send_message(chat_id=target_id, text=text)
+                sent += 1
+            except Exception:
+                failed += 1
+            await asyncio.sleep(0.05)
+
+        await status_msg.edit_text(
+            f"✅ Тарату аяқталды.\n• Жетті: {sent}\n• Қате/бұғатталған: {failed}"
+        )
+        await message.answer("Админ панель:", reply_markup=admin_menu())
+        return
+
     state = USER_STATE.setdefault(
         user_id,
         {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural"},
@@ -220,12 +399,13 @@ async def handle_text(message: Message) -> None:
                 voice=BF(audio, filename=f"tts_{i}.mp3"),
                 caption=caption,
             )
+            await record_tts()
             if i < total:
                 await asyncio.sleep(0.7)
     except Exception:
         await message.answer(
             "⚠️ TTS уақытша жауап бермеді, сәлден соң қайтала.\n"
-            "Қате қайталанса, админге жаз: @coalfmcrwwqxcrr"
+            f"Қате қайталанса, админге жаз: {ADMIN_CONTACT}"
         )
     finally:
         if wait_msg:

@@ -5,7 +5,7 @@ from io import BytesIO
 
 import edge_tts
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile as BF,
     KeyboardButton as KB,
@@ -35,14 +35,12 @@ VOICES = {
 
 USER_STATE: dict[int, dict[str, str]] = {}
 AUDIO_CACHE: dict[tuple[str, str], bytes] = {}
-TTS_SEMAPHORE = asyncio.Semaphore(3)
+TTS_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def main_menu() -> RKM:
     return RKM(
-        keyboard=[
-            [KB(text="🇰🇿 Қазақша"), KB(text="🇷🇺 Орысша")],
-        ],
+        keyboard=[[KB(text="🇰🇿 Қазақша"), KB(text="🇷🇺 Орысша")]],
         resize_keyboard=True,
     )
 
@@ -58,12 +56,13 @@ def voices_menu(lang: str) -> RKM:
     )
 
 
-def split_text(text: str, max_len: int = 800) -> list[str]:
+def split_text(text: str, max_len: int = 450) -> list[str]:
+    text = text.strip()
     if len(text) <= max_len:
         return [text]
 
     parts: list[str] = []
-    remaining = text.strip()
+    remaining = text
     while remaining:
         if len(remaining) <= max_len:
             parts.append(remaining)
@@ -112,7 +111,7 @@ async def synth_tts(text: str, voice: str, retries: int = 3) -> bytes:
                         raise RuntimeError("Empty audio stream from edge_tts")
                     return data
 
-                audio_bytes = await asyncio.wait_for(_generate(), timeout=20)
+                audio_bytes = await asyncio.wait_for(_generate(), timeout=35)
                 AUDIO_CACHE[cache_key] = audio_bytes
                 if len(AUDIO_CACHE) > 300:
                     AUDIO_CACHE.pop(next(iter(AUDIO_CACHE)))
@@ -120,10 +119,11 @@ async def synth_tts(text: str, voice: str, retries: int = 3) -> bytes:
             except Exception as err:
                 last_error = err
                 logging.exception(
-                    "EDGE_TTS_FAILED attempt=%s/%s voice=%s",
+                    "EDGE_TTS_FAILED attempt=%s/%s voice=%s len=%s",
                     attempt,
                     retries,
                     voice,
+                    len(text),
                 )
                 if attempt < retries:
                     await asyncio.sleep(1.5 * attempt)
@@ -141,13 +141,26 @@ async def cmd_start(message: Message) -> None:
         {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural"},
     )
     await message.answer(
-        "🎙 **DausLab TTS** — мәтінді табиғи дауысқа айналдыратын бот.\n\n"
-        "• 800 таңбаға дейінгі мәтін бір аудио болып шығады.\n"
-        "• 800 таңбадан асса, сөйлем ортасынан қиылмай **2 немесе одан да көп аудиоға** ретімен бөлінеді.\n"
-        "• Ұзын мәтіндерді еркін жібере бер, өзім бөліп дайындаймын.\n\n"
+        "🎙 DausLab TTS — мәтінді дауысқа айналдыратын бот.\n\n"
+        "• 450 таңбаға дейін — 1 аудио\n"
+        "• Одан ұзын мәтін — сөйлем бойынша бірнеше аудиоға бөлінеді\n\n"
         "Тілді таңда:",
         reply_markup=main_menu(),
     )
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(
+        "Тілді → дауысты таңда да, мәтін жібер. Ұзын мәтін өзі бөлінеді.\n"
+        "Админ: @coalfmcrwwqxcrr",
+        reply_markup=main_menu(),
+    )
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: Message) -> None:
+    await message.answer("Админ: @coalfmcrwwqxcrr", reply_markup=main_menu())
 
 
 @dp.message(F.text.in_(VOICES.keys()))
@@ -158,31 +171,25 @@ async def pick_lang(message: Message) -> None:
         {"lang": lang, "voice": list(VOICES[lang].values())[0]},
     )
     state["lang"] = lang
-    await message.answer(
-        f"{lang} таңдалды.\n\n"
-        "Дауыс иесін таңда — содан кейін қысқа да, ұзын да мәтін жібере аласың. "
-        "800 таңбадан асса, автоматты түрде бөлек аудиоларға бөлінеді:",
-        reply_markup=voices_menu(lang),
-    )
+    await message.answer(f"{lang} таңдалды. Кім айтатынын таңда:", reply_markup=voices_menu(lang))
 
 
 @dp.message(F.text == "🏠 Басты мәзір")
 async def back_menu(message: Message) -> None:
-    await message.answer(
-        "🏠 Басты мәзір.\n"
-        "Қажетті тілді таңда — ұзын мәтіндерді өзім бірнеше аудиоға бөліп оқимын:",
-        reply_markup=main_menu(),
-    )
+    await message.answer("Басты мәзір:", reply_markup=main_menu())
 
 
 @dp.message(F.text)
 async def handle_text(message: Message) -> None:
+    text = (message.text or "").strip()
+    if not text or text.startswith("/"):
+        return
+
     user_id = message.from_user.id
     state = USER_STATE.setdefault(
         user_id,
         {"lang": "🇰🇿 Қазақша", "voice": "kk-KZ-DauletNeural"},
     )
-    text = message.text.strip()
 
     for lang, voices in VOICES.items():
         if text in voices:
@@ -190,20 +197,16 @@ async def handle_text(message: Message) -> None:
             state["voice"] = voices[text]
             await message.answer(
                 f"✅ Дауыс таңдалды: {text}\n\n"
-                "Енді мәтін жібер — шектеу жоқ дерлік:\n"
-                "• 800 таңбаға дейін — 1 аудио\n"
-                "• 800 таңбадан асса — 2 немесе одан да көп аудиоға бөлінеді\n"
-                "• Сөйлемдер реті сақталып, таза дыбысталады.",
+                "Енді мәтін жібер — 450 таңбадан асса, бірнеше аудиоға бөлінеді.",
                 reply_markup=main_menu(),
             )
             return
 
-    parts = split_text(text, max_len=800)
-
+    parts = split_text(text, max_len=450)
     wait_msg = None
     if TTS_SEMAPHORE.locked() or len(parts) > 1:
         wait_msg = await message.answer(
-            f"⏳ Мәтін {len(parts)} аудио бөлікке бөлініп дайындалуда, сәл күт..."
+            f"⏳ {len(parts)} бөлікке бөлініп дайындалуда, сәл күт..."
             if len(parts) > 1
             else "⏳ Кезекте тұр, сәл күт..."
         )
@@ -217,6 +220,8 @@ async def handle_text(message: Message) -> None:
                 voice=BF(audio, filename=f"tts_{i}.mp3"),
                 caption=caption,
             )
+            if i < total:
+                await asyncio.sleep(0.7)
     except Exception:
         await message.answer(
             "⚠️ TTS уақытша жауап бермеді, сәлден соң қайтала.\n"
